@@ -323,6 +323,21 @@ def test_strip_cjk_removes_cjk_and_emoji_but_keeps_latin(monkeypatch):
     assert _strip_cjk("Hello 三号 world \U0001f600 ok") == "Hello world ok"
 
 
+@pytest.mark.parametrize(
+    "codepoint",
+    [0x3040, 0x309F, 0x30A0, 0x30FF, 0x4E00, 0x9FFF, 0x1F1E0, 0x1F6FF],
+)
+def test_strip_cjk_removes_declared_range_boundaries(monkeypatch, codepoint):
+    monkeypatch.setattr(wm, "_CJK_STRIP", True)
+    assert _strip_cjk(f"before{chr(codepoint)}after") == "before after"
+
+
+@pytest.mark.parametrize("codepoint", [0x303F, 0x3100, 0x4DFF, 0xA000, 0x1F1DF])
+def test_strip_cjk_keeps_adjacent_codepoints(monkeypatch, codepoint):
+    monkeypatch.setattr(wm, "_CJK_STRIP", True)
+    assert _strip_cjk(f"before{chr(codepoint)}after") == f"before{chr(codepoint)}after"
+
+
 def test_strip_cjk_reverts_when_output_would_be_empty(monkeypatch):
     monkeypatch.setattr(wm, "_CJK_STRIP", True)
     # A pure-CJK string would blank out; keep the original (no worse for baseline).
