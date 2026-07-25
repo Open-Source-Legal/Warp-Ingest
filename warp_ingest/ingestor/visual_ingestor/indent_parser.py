@@ -9,6 +9,20 @@ from warp_ingest.ingestor_utils.utils import detect_block_center_aligned
 LEVEL_DEBUG = False
 NO_INDENT = False
 
+
+def _digit_count_below(text, limit):
+    """True iff *text* has fewer than *limit* chars where ``str.isdigit()``.
+
+    Same result as ``sum(c.isdigit() for c in text) < limit`` but stops
+    counting at *limit* (block texts here are whole paragraphs)."""
+    count = 0
+    for c in text:
+        if c.isdigit():
+            count += 1
+            if count >= limit:
+                return False
+    return True
+
 roman_tallies: dict[str, int] = {
     "I": 1,
     "V": 5,
@@ -146,9 +160,7 @@ class IndentParser:
                     "left": block["visual_lines"][0]["box_style"][1],
                     "top": block["visual_lines"][0]["box_style"][0],
                 }
-                header_numbers_limit = (
-                    sum(c.isdigit() for c in block["block_text"]) < 10
-                )
+                header_numbers_limit = _digit_count_below(block["block_text"], 10)
                 not_symbol_start = block["block_text"][0].isalnum()
 
                 line = line_parser.bare_line(block["block_text"])

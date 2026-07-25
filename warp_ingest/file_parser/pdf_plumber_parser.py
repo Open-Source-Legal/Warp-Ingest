@@ -30,8 +30,14 @@ import threading
 from concurrent.futures import ProcessPoolExecutor
 
 import pdfplumber
+from pdfminer.converter import PDFPageAggregator
 from pdfminer.layout import LTChar, LTContainer, LTLine, LTRect
+from pdfminer.pdffont import PDFUnicodeNotDefined
+from pdfminer.utils import apply_matrix_rect
 from pdfplumber.utils import extract_words as _pp_extract_words
+
+from warp_ingest.file_parser.fast_content_parser import FastPageInterpreter
+from warp_ingest.ingestor_utils.gc_guard import parse_gc_guard
 
 from warp_ingest.file_parser.file_parser import FileParser
 
@@ -1027,6 +1033,234 @@ def _iter_layout_leaves(objs):
             yield o
 
 
+class _CharDictDevice(PDFPageAggregator):
+    """A ``PDFPageAggregator`` that emits warp's char dicts during rendering.
+
+    Only :meth:`render_char` is overridden: instead of constructing an
+    ``LTChar`` per glyph and adding it to the layout tree (to be walked and
+    converted to a dict afterwards), the *same* geometry math as
+    ``LTChar.__init__`` -- same float operations through the same
+    ``apply_matrix_rect`` -- runs inline and appends the finished char dict,
+    already shifted into pdfplumber's top-left-origin page space.  Rule
+    lines / rects still come from the inherited (unmodified) ``paint_path``,
+    so their geometry is byte-identical by construction; the resulting layout
+    tree simply contains no chars.
+
+    ``page_height`` / ``mb_x0`` / ``mb_top`` / ``initial_doctop`` implement
+    pdfplumber's own device-space -> page-space formula (identical to the one
+    in :func:`_fast_page_objects`).
+    """
+
+    def __init__(self, rsrcmgr, pageno, page_height, mb_x0, mb_top, initial_doctop):
+        PDFPageAggregator.__init__(self, rsrcmgr, pageno=pageno, laparams=None)
+        self.chars = []
+        self._page_height = page_height
+        self._mb_x0 = mb_x0
+        self._mb_top = mb_top
+        self._initial_doctop = initial_doctop
+
+    def render_string_horizontal(
+        self,
+        seq,
+        matrix,
+        pos,
+        font,
+        fontsize,
+        scaling,
+        charspace,
+        wordspace,
+        rise,
+        dxscale,
+        ncs,
+        graphicstate,
+    ):
+        """The inherited loop with :meth:`render_char` inlined.
+
+        Everything constant across one text run — the font's descent line,
+        the matrix's a/b/c/d, the upright flag, the products of constant
+        operands — is hoisted out of the per-glyph work; each remaining
+        float expression keeps the original's operand order so the results
+        are bit-identical to ``LTChar`` + ``apply_matrix_rect`` (which build
+        each corner as ``a*x + c*y + e2`` etc.; only glyph-dependent factors
+        vary per char).  Vertical fonts never reach this method (the
+        inherited ``render_string`` dispatches them to the vertical loop).
+        """
+        (x, y) = pos
+        needcharspace = False
+        (a, b, c, d, e, f) = matrix
+        bl = font.get_descent() * fontsize + rise  # bbox bottom (text space)
+        bt = bl + fontsize  # bbox top (text space)
+        upright = a * d * scaling > 0 and b * c <= 0
+        fontname = font.fontname
+        a0 = a * 0
+        b0 = b * 0
+        cbl = c * bl
+        cbt = c * bt
+        dbl = d * bl
+        dbt = d * bt
+        height = self._page_height
+        mb_x0 = self._mb_x0
+        mb_top = self._mb_top
+        initial_doctop = self._initial_doctop
+        char_width = font.char_width
+        to_unichr = font.to_unichr
+        decode = font.decode
+        append = self.chars.append
+        for obj in seq:
+            if isinstance(obj, (int, float)):
+                x -= obj * dxscale
+                needcharspace = True
+            elif isinstance(obj, bytes):
+                for cid in decode(obj):
+                    if needcharspace:
+                        x += charspace
+                    # ---- inlined render_char ----
+                    try:
+                        text = to_unichr(cid)
+                        assert isinstance(text, str), str(type(text))
+                    except PDFUnicodeNotDefined:
+                        text = f"(cid:{cid})"
+                    # same association as LTChar: (w * fontsize) * scaling
+                    adv = char_width(cid) * fontsize * scaling
+                    # translate_matrix(matrix, (x, y)) -> e2/f2
+                    e2 = x * a + y * c + e
+                    f2 = x * b + y * d + f
+                    # apply_matrix_rect on (0, bl, adv, bt), corner by corner
+                    left1 = a0 + cbl + e2
+                    bottom1 = b0 + dbl + f2
+                    aadv = a * adv
+                    badv = b * adv
+                    right1 = aadv + cbl + e2
+                    bottom2 = badv + dbl + f2
+                    right2 = aadv + cbt + e2
+                    top1 = badv + dbt + f2
+                    left2 = a0 + cbt + e2
+                    top2 = b0 + dbt + f2
+                    x0 = min(left1, left2, right1, right2)
+                    y0 = min(bottom1, bottom2, top1, top2)
+                    x1 = max(left1, left2, right1, right2)
+                    y1 = max(bottom1, bottom2, top1, top2)
+                    top = (height - y1) + mb_top
+                    append(
+                        {
+                            "text": text,
+                            "x0": x0 + mb_x0,
+                            "x1": x1 + mb_x0,
+                            "top": top,
+                            "bottom": (height - y0) + mb_top,
+                            "doctop": initial_doctop + top,
+                            "upright": upright,
+                            "size": y1 - y0,
+                            "fontname": fontname,
+                        }
+                    )
+                    x += adv
+                    # ---- end inlined render_char ----
+                    if cid == 32 and wordspace:
+                        x += wordspace
+                    needcharspace = True
+            else:
+                logger.warning(
+                    "Cannot render horizontal string because "
+                    "%r is not a valid int, float or bytes.",
+                    obj,
+                )
+        return (x, y)
+
+    def render_char(
+        self, matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate
+    ):
+        try:
+            text = font.to_unichr(cid)
+            assert isinstance(text, str), str(type(text))
+        except PDFUnicodeNotDefined:
+            text = f"(cid:{cid})"
+        # --- LTChar.__init__'s exact bbox math, inlined ---
+        adv = font.char_width(cid) * fontsize * scaling
+        if font.is_vertical():
+            (vx, vy) = font.char_disp(cid)
+            vx = fontsize * 0.5 if vx is None else vx * fontsize * 0.001
+            vy = (1000 - vy) * fontsize * 0.001
+            bbox = (-vx, vy + rise + adv, -vx + fontsize, vy + rise)
+        else:
+            descent = font.get_descent() * fontsize
+            bbox = (0, descent + rise, adv, descent + rise + fontsize)
+        (a, b, c, d, _e, _f) = matrix
+        upright = a * d * scaling > 0 and b * c <= 0
+        (x0, y0, x1, y1) = apply_matrix_rect(matrix, bbox)
+        if x1 < x0:
+            (x0, x1) = (x1, x0)
+        if y1 < y0:
+            (y0, y1) = (y1, y0)
+        size = (x1 - x0) if font.is_vertical() else (y1 - y0)
+        # --- pdfplumber's page-space shift (see _fast_page_objects) ---
+        height = self._page_height
+        mb_top = self._mb_top
+        top = (height - y1) + mb_top
+        self.chars.append(
+            {
+                "text": text,
+                "x0": x0 + self._mb_x0,
+                "x1": x1 + self._mb_x0,
+                "top": top,
+                "bottom": (height - y0) + mb_top,
+                "doctop": self._initial_doctop + top,
+                "upright": upright,
+                "size": size,
+                "fontname": font.fontname,
+            }
+        )
+        return adv
+
+
+def _device_page_objects(page):
+    """Interpret the page's content streams with :class:`_CharDictDevice`.
+
+    Byte-identical char dicts to :func:`_fast_page_objects` (verified across
+    the corpus), but the per-glyph ``LTChar`` construction, layout-tree
+    aggregation, and leaf walk never happen.  Lines / rects are read from the
+    device's (now char-free) layout tree exactly as before.
+
+    Returns ``(char_dicts, line_dicts, rect_dicts)``.
+    """
+    if page.pdf.laparams is not None:
+        # Layout analysis was requested by the caller; the aggregate tree
+        # matters there, so use the original path.
+        raise RuntimeError("laparams set; device fast path disabled")
+    device = _CharDictDevice(
+        page.pdf.rsrcmgr,
+        page.page_number,
+        page.height,
+        page.mediabox[0],
+        page.mediabox[1],
+        page.initial_doctop,
+    )
+    interpreter = FastPageInterpreter(page.pdf.rsrcmgr, device)
+    interpreter.process_page(page.page_obj)
+    ltpage = device.get_result()
+    lines = []
+    rects = []
+    for o in _iter_layout_leaves(ltpage._objs):
+        cls = o.__class__
+        if cls is LTLine:
+            lines.append(_shift_rect(page, o))
+        elif cls is LTRect:
+            rects.append(_shift_rect(page, o))
+    return device.chars, lines, rects
+
+
+def _shift_rect(page, o):
+    """pdfplumber's page-space shift for a line/rect layout object."""
+    height = page.height
+    mb_x0, mb_top = page.mediabox[:2]
+    return {
+        "x0": o.x0 + mb_x0,
+        "x1": o.x1 + mb_x0,
+        "top": (height - o.y1) + mb_top,
+        "bottom": (height - o.y0) + mb_top,
+    }
+
+
 def _fast_page_objects(page):
     """Read chars + rule lines/rects straight off pdfminer's layout tree.
 
@@ -1218,34 +1452,41 @@ def _should_route_to_ocr(words, lines, force_ocr=False):
 
 
 def _render_page(page, force_ocr=False, disable_ocr=False):
-    # Fast path: read words + rule lines/rects directly off pdfminer's layout
-    # tree (byte-identical to the pdfplumber calls below, ~1.8x faster on
-    # text-dense pages).  Fall back to pdfplumber if anything unexpected arises
-    # so a single odd page can never lose its text.
+    # Fastest path: interpret the page once with the char-dict device (no
+    # per-glyph LTChar objects, no layout-tree walk; byte-identical output).
+    # Falls back to the layout-tree fast path, then to pdfplumber, if anything
+    # unexpected arises so a single odd page can never lose its text.
     try:
-        chars, raw_lines, raw_rects = _fast_page_objects(page)
+        chars, raw_lines, raw_rects = _device_page_objects(page)
         words = _words_from_chars(chars)
         svg = _render_svg_from_paths(raw_lines, raw_rects, page.width, page.height)
-    except Exception as e:  # pragma: no cover - defensive fallback
-        logger.warning("fast extraction failed (%s); using pdfplumber path", e)
+    except Exception as e:
+        logger.warning("device extraction failed (%s); using layout tree", e)
         try:
-            words = page.extract_words(
-                x_tolerance=WORD_X_TOLERANCE,
-                y_tolerance=WORD_Y_TOLERANCE,
-                keep_blank_chars=False,
-                use_text_flow=False,
-                extra_attrs=["fontname", "size"],
-            )
-            svg = _render_svg(page)
+            chars, raw_lines, raw_rects = _fast_page_objects(page)
+            words = _words_from_chars(chars)
+            svg = _render_svg_from_paths(raw_lines, raw_rects, page.width, page.height)
         except Exception as e2:  # pragma: no cover - defensive fallback
-            # The embedded text layer is unreadable (e.g. a malformed
-            # ICC-colorspace stream that crashes pdfminer's layout analysis).
-            # Rather than drop the whole page, treat it like a scanned page:
-            # leave it text-less so the sparse-page detector below routes it to
-            # OCR (which reads the rendered image and recovers the text).
-            logger.warning("text extraction failed (%s); routing page to OCR", e2)
-            words = []
-            svg = ""
+            logger.warning("fast extraction failed (%s); using pdfplumber path", e2)
+            try:
+                words = page.extract_words(
+                    x_tolerance=WORD_X_TOLERANCE,
+                    y_tolerance=WORD_Y_TOLERANCE,
+                    keep_blank_chars=False,
+                    use_text_flow=False,
+                    extra_attrs=["fontname", "size"],
+                )
+                svg = _render_svg(page)
+            except Exception as e3:  # pragma: no cover - defensive fallback
+                # The embedded text layer is unreadable (e.g. a malformed
+                # ICC-colorspace stream that crashes pdfminer's layout
+                # analysis).  Rather than drop the whole page, treat it like a
+                # scanned page: leave it text-less so the sparse-page detector
+                # below routes it to OCR (which reads the rendered image and
+                # recovers the text).
+                logger.warning("text extraction failed (%s); routing page to OCR", e3)
+                words = []
+                svg = ""
     # Unmapped-glyph markers ("(cid:NN)") are unextractable glyphs, not text:
     # strip them so a page whose fonts carry no usable ToUnicode CMap collapses
     # to (near) zero words and is routed to OCR below, exactly like a scanned
@@ -1418,7 +1659,7 @@ def _render_page_range(filepath, password, page_indices, force_ocr, disable_ocr=
     :func:`pdf_to_xhtml` exactly -- including the per-page empty-div fallback --
     so the assembled document is byte-identical to a serial parse."""
     divs = []
-    with pdfplumber.open(filepath, password=password or "") as pdf:
+    with parse_gc_guard(), pdfplumber.open(filepath, password=password or "") as pdf:
         for i in page_indices:
             page = pdf.pages[i]
             try:
@@ -1433,7 +1674,9 @@ def _render_page_range(filepath, password, page_indices, force_ocr, disable_ocr=
                 )
             divs.append((i, div))
             # Drop this page's cached chars/layout so a worker's peak memory is
-            # one page, not its whole stripe (large S-1 bodies run to GBs).
+            # one page, not its whole stripe (large S-1 bodies run to GBs;
+            # reference counting frees them immediately -- the GC guard only
+            # defers *cycle* collection to the end of the stripe).
             page.flush_cache()
     return divs
 
@@ -1471,6 +1714,11 @@ def pdf_to_xhtml(filepath, password=None, force_ocr=False, disable_ocr=False):
     passed to the pool workers as an argument because the persistent spawn pool
     inherits the environment only once, at spawn).
     """
+    with parse_gc_guard():
+        return _pdf_to_xhtml_impl(filepath, password, force_ocr, disable_ocr)
+
+
+def _pdf_to_xhtml_impl(filepath, password, force_ocr, disable_ocr):
     page_divs = None
     workers = _fe_worker_count()
     # Never nest pools: inside a multiprocessing child (our own front-end

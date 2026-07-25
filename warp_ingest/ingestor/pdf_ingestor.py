@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 from warp_ingest.file_parser import pdf_file_parser
 from warp_ingest.ingestor.opencontracts_exporter import to_opencontracts_export
 from warp_ingest.ingestor_utils import utils
+from warp_ingest.ingestor_utils.gc_guard import parse_gc_guard
 from warp_ingest.ingestor_utils.utils import (
     NpEncoder,
     detect_block_center_aligned,
@@ -209,6 +210,15 @@ def parse_pdf(doc_location, parse_options):
 
 
 def parse_blocks(
+    tika_html_doc,
+    render_format: str = "all",
+    parse_pages: tuple = (),
+):
+    with parse_gc_guard():
+        return _parse_blocks_impl(tika_html_doc, render_format, parse_pages)
+
+
+def _parse_blocks_impl(
     tika_html_doc,
     render_format: str = "all",
     parse_pages: tuple = (),

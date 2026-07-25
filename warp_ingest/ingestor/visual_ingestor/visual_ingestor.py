@@ -223,10 +223,12 @@ class Doc:
                         page.insert(0, new_p)
                     p_list = [new_p, orig_p]
                 for p in p_list:
+                    # One BS4 text walk per tag; p is not mutated below.
+                    p_text = p.text
                     if line_idx > len(all_p) - 3:
-                        text_only = text_only_pattern.sub("", p.text).strip()
+                        text_only = text_only_pattern.sub("", p_text).strip()
                         if not (
-                            text_only == "" and year_pattern.search(p.text) is None
+                            text_only == "" and year_pattern.search(p_text) is None
                         ):
                             # Possible year?
                             if text_only not in last_line_counts:
@@ -236,7 +238,7 @@ class Doc:
                                     last_line_counts[text_only] + 1
                                 )
                     box_style, line_style, word_line_styles = (
-                        style_utils.parse_tika_style(p["style"], p.text, page_width)
+                        style_utils.parse_tika_style(p["style"], p_text, page_width)
                     )
                     is_page_header = box_style[0] < header_cutoff  # Check box_style.top
                     is_page_footer = box_style[0] > footer_cutoff  # Check box_style.top
@@ -266,8 +268,8 @@ class Doc:
                             changed,
                         ),
                     )
-                    if len(p.text) > 0:
-                        word_count = len(p.text.split())
+                    if len(p_text) > 0:
+                        word_count = len(p_text.split())
                         vl_word_counts.append(word_count)
                         if line_style not in self.line_style_word_stats:
                             self.line_style_word_stats[line_style] = []
@@ -420,7 +422,8 @@ class Doc:
                 if line_idx >= len(page_p_styles[page_idx]):
                     break
                 p = all_p[line_idx]
-                p_text = p.text
+                raw_p_text = p.text  # one BS4 text walk per line
+                p_text = raw_p_text
                 for word, replacement in line_parser.unicode_list_types.items():
                     p_text = p_text.replace(word, replacement)
                 lp_line = line_parser.bare_line(p_text)
@@ -443,7 +446,7 @@ class Doc:
                     line_idx,
                     loc_key,
                     lp_line,
-                    p,
+                    raw_p_text,
                     page_footers,
                     page_headers,
                     page_idx,
@@ -2166,7 +2169,7 @@ class Doc:
         line_idx,
         loc_key,
         lp_line,
-        p,
+        p_text,
         page_footers,
         page_headers,
         page_idx,
@@ -2176,13 +2179,13 @@ class Doc:
         if box_style[4] < 1:  # Really small text
             return True, False
         if line_idx > len(all_p) - 2 or line_idx < 2:
-            num_only = not_a_number_pattern.sub("", p.text).strip()
+            num_only = not_a_number_pattern.sub("", p_text).strip()
             do_ignore = True
             if line_idx < 2:
-                remove_whole_numbers = integer_pattern.sub("", p.text).strip()
+                remove_whole_numbers = integer_pattern.sub("", p_text).strip()
                 if (
-                    len(remove_whole_numbers) == len(p.text)
-                    or not p.text.lower().startswith("page")
+                    len(remove_whole_numbers) == len(p_text)
+                    or not p_text.lower().startswith("page")
                 ) and lp_line.word_count > 1:
                     do_ignore = False
             if (
@@ -2193,7 +2196,7 @@ class Doc:
             ):
                 return True, False
             else:
-                text_only = text_only_pattern.sub("", p.text).strip()
+                text_only = text_only_pattern.sub("", p_text).strip()
                 if (
                     text_only in last_line_counts
                     and last_line_counts[text_only] > 2
@@ -2201,17 +2204,17 @@ class Doc:
                     and line_idx > len(all_p) - 2
                 ):
                     return True, False
-        if p.text:
-            if p.text.startswith("Source:"):
+        if p_text:
+            if p_text.startswith("Source:"):
                 return True, False
             elif (
-                not len(single_char_pattern.sub("", p.text).strip())
+                not len(single_char_pattern.sub("", p_text).strip())
                 and box_style[1] < 5
             ):
                 #  Get rid of single letter text, which might be a water mark
                 return True, False
         ignore, ignore_all_after = self.should_ignore(
-            p.text,
+            p_text,
             "header" if lp_line.is_header else None,
         )
         if ignore:
@@ -2238,7 +2241,7 @@ class Doc:
                     and not lp_line.dot_numbered_line
                 ):
                     if HF_DEBUG:
-                        print(f"skipping header : {p.text}, {loc_key}, {page_idxs}")
+                        print(f"skipping header : {p_text}, {loc_key}, {page_idxs}")
                     return True, False
         elif (
             is_page_footer and loc_key in page_footers and not lp_line.dot_numbered_line
@@ -2246,14 +2249,14 @@ class Doc:
             page_idxs = page_footers[loc_key]
             if len(page_idxs) > 1:
                 if HF_DEBUG:
-                    print(f"skipping footer : {p.text}, {loc_key}")
+                    print(f"skipping footer : {p_text}, {loc_key}")
                 return True, False
         if box_style[4] < 1:  # Check height
             # We are referring to some really small text here.
             if LINE_DEBUG:
-                print(f"Ignoring really small line {p.text}.. ", box_style)
+                print(f"Ignoring really small line {p_text}.. ", box_style)
             return True, False
-        if p.text in filter_out_pattern_list:
+        if p_text in filter_out_pattern_list:
             return False, True
         else:
             return False, False
@@ -2411,6 +2414,14 @@ class Doc:
         return header_line_info, normal_line_info
 
     def get_class(self, line_style):
+        # Exact-hit shortcut (perf): once a style is in line_style_classes its
+        # class is fixed — keys are only ever appended, and dict iteration is
+        # insertion-ordered, so the fuzzy scan below would find the same first
+        # match it found when the style was first seen and return the very
+        # value memoized here.  O(1) instead of a scan over every known style.
+        known = self.line_style_classes.get(line_style)
+        if known is not None:
+            return known
 
         def cmp_with_keys():
             for key in self.line_style_classes:
