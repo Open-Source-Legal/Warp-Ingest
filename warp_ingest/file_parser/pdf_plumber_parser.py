@@ -37,9 +37,8 @@ from pdfminer.utils import apply_matrix_rect
 from pdfplumber.utils import extract_words as _pp_extract_words
 
 from warp_ingest.file_parser.fast_content_parser import FastPageInterpreter
-from warp_ingest.ingestor_utils.gc_guard import parse_gc_guard
-
 from warp_ingest.file_parser.file_parser import FileParser
+from warp_ingest.ingestor_utils.gc_guard import parse_gc_guard
 
 logger = logging.getLogger(__name__)
 
@@ -1085,9 +1084,9 @@ class _CharDictDevice(PDFPageAggregator):
         vary per char).  Vertical fonts never reach this method (the
         inherited ``render_string`` dispatches them to the vertical loop).
         """
-        (x, y) = pos
+        x, y = pos
         needcharspace = False
-        (a, b, c, d, e, f) = matrix
+        a, b, c, d, e, f = matrix
         bl = font.get_descent() * fontsize + rise  # bbox bottom (text space)
         bt = bl + fontsize  # bbox top (text space)
         upright = a * d * scaling > 0 and b * c <= 0
@@ -1178,20 +1177,20 @@ class _CharDictDevice(PDFPageAggregator):
         # --- LTChar.__init__'s exact bbox math, inlined ---
         adv = font.char_width(cid) * fontsize * scaling
         if font.is_vertical():
-            (vx, vy) = font.char_disp(cid)
+            vx, vy = font.char_disp(cid)
             vx = fontsize * 0.5 if vx is None else vx * fontsize * 0.001
             vy = (1000 - vy) * fontsize * 0.001
             bbox = (-vx, vy + rise + adv, -vx + fontsize, vy + rise)
         else:
             descent = font.get_descent() * fontsize
             bbox = (0, descent + rise, adv, descent + rise + fontsize)
-        (a, b, c, d, _e, _f) = matrix
+        a, b, c, d, _e, _f = matrix
         upright = a * d * scaling > 0 and b * c <= 0
-        (x0, y0, x1, y1) = apply_matrix_rect(matrix, bbox)
+        x0, y0, x1, y1 = apply_matrix_rect(matrix, bbox)
         if x1 < x0:
-            (x0, x1) = (x1, x0)
+            x0, x1 = (x1, x0)
         if y1 < y0:
-            (y0, y1) = (y1, y0)
+            y0, y1 = (y1, y0)
         size = (x1 - x0) if font.is_vertical() else (y1 - y0)
         # --- pdfplumber's page-space shift (see _fast_page_objects) ---
         height = self._page_height

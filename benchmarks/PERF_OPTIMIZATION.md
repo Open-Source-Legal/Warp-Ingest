@@ -1,7 +1,90 @@
-# Warp parse-throughput optimization (2026-06-28; rounds 2–3 2026-07-02)
+# Warp parse-throughput optimization (2026-06-28; rounds 2–3 2026-07-02; round 4 2026-07-25)
 
 Goal: make warp's parse speed competitive without regressing quality or tests.
 Methodology and levers, with measured effect and regression risk.
+
+## Round 4 (2026-07-25): content tokenizer, char-dict device, GC scheduling, engine prefilters — 1.5×
+
+All levers are **output-identical** and verified three ways: byte-identity of
+XHTML + `all`/`json`/`html` renders + block texts over a 36-doc corpus (the
+dense benchmark set, the FortWorth contracts, and 20 hetero-100 enterprise
+pages); a token-stream differential of the new content tokenizer against
+pdfminer's on every content stream of every fixture PDF (5.3k pages, 42M
+tokens, positions included) plus ~12k adversarial fuzz cases; and the full
+pytest suite.
+
+| config (dense set, no-OCR, 3-run warm median, 4-CPU box, Python 3.11) | front-end | engine | total | **pages/s** |
+|---|---|---|---|---|
+| round-3 tip (`main` @ bd76cc6), default workers | 7024 ms | 6037 ms | 13061 ms | **22.0** |
+| + round 4, default workers | 3938 ms | 4583 ms | 8521 ms | **33.7** (**1.53×**) |
+| round-3 tip, workers=1 | 19745 ms | 6099 ms | 25844 ms | **11.1** |
+| + round 4, workers=1 | see final table below | | | |
+
+1. **Fast content-stream tokenizer** (`file_parser/fast_content_parser.py`,
+   ~55% of front-end time): pdfminer tokenizes content streams through a
+   per-chunk state machine (`PSBaseParser._parse_main` + one method dispatch
+   per token, 4096-byte refills).  `FastContentParser` produces the same
+   `(pos, token)` stream in one pass over the concatenated stream bytes and
+   feeds pdfminer's **unmodified** `PSStackParser`/`PDFContentParser` stack
+   machine — `nextobject()`, `do_keyword`, and the BI/ID/EI inline-image
+   protocol (which re-tokenizes from the post-image offset) behave exactly as
+   before.  Deliberately replicated quirks: the `\CR LF`-at-chunk-edge string
+   escape artifact (original chunk geometry is reconstructed per stream), the
+   lazy `AssertionError` on `\4xx`+ octal escapes (poisoned token tail — an
+   eager raise would crash on inline-image bytes the original never lexes),
+   EOF one-shot-flush token drops, silent number/keyword drops, and the
+   stream-boundary "tack on whitespace" flush (pdfminer #1157) via a joiner
+   byte.  `FastPageInterpreter.execute` also caches operator-method dispatch
+   (keywords are interned singletons).
+2. **Char-dict device** (`_CharDictDevice` in `pdf_plumber_parser`): a
+   `PDFPageAggregator` whose `render_string_horizontal` emits warp's char
+   dicts directly — `LTChar.__init__`'s exact bbox math (same float ops,
+   same association, through to the corner expressions of
+   `apply_matrix_rect`) inlined with per-text-run constants hoisted (descent
+   line, matrix a/b/c/d products, upright flag, fontname).  No per-glyph
+   `LTChar` objects, no layout-tree aggregation, no leaf walk; rule
+   lines/rects still come from the inherited, unmodified `paint_path`.
+   Fallback chain preserved: device → layout-tree fast path → pdfplumber →
+   OCR routing.
+3. **GC parse guard** (`ingestor_utils/gc_guard.py`, both pipeline halves +
+   FE pool workers): a document parse allocates millions of containers, so
+   CPython's gen-2 collections fire repeatedly *inside* every parse and scan
+   the entire heap — ~15–30% of engine wall time on a warm process (measured
+   787→551 ms on a grown heap).  The reentrant, thread-safe guard raises the
+   gen-2 threshold for the duration of a parse (young gens keep collecting,
+   so memory stays bounded) and, on outermost exit, runs one full collection
+   *only if* the pending gen-2 counter crossed the threshold the stock
+   scheduler would have fired at — i.e. it purely reschedules the same
+   collections to parse boundaries.  `WARP_GC_GUARD=0` disables.
+4. **`sent_tokenize` prefilter v3** (`ingestor_utils/utils.py`): the ~350
+   abbreviation-protection rules ran ~27k surviving regex subs per S-1
+   exhibit though only ~3% fire.  Per text, one pass builds (a) the
+   word_exact candidate set — for a purely-alphanumeric abb, `\s{abb}.\s`
+   can only match a whitespace-delimited chunk equal to `abb` or `abb+c`
+   (`\s` ≡ `str.isspace` over all of Unicode, verified; non-ASCII chunks
+   contribute bounded prefixes since casefold can shift lengths) — and (b)
+   the dotted-rule set — `u.s`-style abbs have literal runs at fixed offsets
+   from a chunk-start anchor (anchors located by a compiled `(?<!\S)[…]`
+   class; positions trusted only when casefold preserved text length).
+   Candidate sets persist across rule fires (a fire rewrites its match
+   same-length/ASCII, so stale sets are only over-inclusive).  Sub scans
+   drop ~30× (27k → <1k per exhibit); soundness is unit-tested per rule
+   shape and the full pass is differential-tested against a replica of the
+   old loop on 1.3k corpus texts.
+5. **Engine micro-restructures**: `get_class` exact-hit dict shortcut
+   (provably returns what the fuzzy scan would — keys are append-only and
+   insertion-ordered); `parse_line` hot loop rewritten with loop-local
+   counters, one casefold per token, frozenset punctuation tables, a
+   tracked has-page-word flag (kills a 38k-call genexpr in `check_header`),
+   and the noun-chunk-ending join skipped when the ending-token set is
+   empty (always, for engine bare lines); `indent_parser` digit count
+   short-circuits at its threshold; one BS4 `.text` walk per `<p>` per
+   phase (`should_ignore_line` now takes the hoisted text).
+
+Not pursued in round 4: native word extraction (replacing pdfplumber's
+`WordExtractor`; ~10-15% of FE, high divergence risk in `cluster_objects`
+mean-clustering), lxml/BS4 replacement (parser-dependent output risk),
+`table_parser` deepcopy specialization (~4% ceiling on table-heavy docs).
 
 ## Round 3 (2026-07-02): single-thread — engine micro-opts + Python 3.14 runtime
 

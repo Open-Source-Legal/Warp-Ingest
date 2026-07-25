@@ -58,9 +58,7 @@ def parse_gc_guard():
         _DEPTH += 1
         if _DEPTH == 1:
             _SAVED_THRESHOLD = gc.get_threshold()
-            gc.set_threshold(
-                _SAVED_THRESHOLD[0], _SAVED_THRESHOLD[1], _RAISED_GEN2
-            )
+            gc.set_threshold(_SAVED_THRESHOLD[0], _SAVED_THRESHOLD[1], _RAISED_GEN2)
     collect_due = False
     try:
         yield

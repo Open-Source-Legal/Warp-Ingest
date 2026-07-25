@@ -149,7 +149,6 @@ for abb in nlm_special_abbs:
 # provably unchanged.
 # ---------------------------------------------------------------------------
 _MAX_ABB_LEN = max((len(r[3].strip().rstrip("_")) for r in rules), default=8)
-_NONSPACE_RUN = re.compile(r"\S+")
 _DOTTED_ABB = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]*)+")
 
 
@@ -231,6 +230,7 @@ def _rule_candidates(text_cf):
                 if j < n and text_cf[j].isspace():
                     dotted_ok.add(abb)
     return exact, dotted_ok
+
 
 # match content inside brackets
 # (?<=\() ==> starts with "("

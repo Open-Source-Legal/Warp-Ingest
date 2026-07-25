@@ -54,13 +54,11 @@ from pdfminer.pdfinterp import (
 from pdfminer.pdftypes import stream_value
 from pdfminer.psparser import (
     ESC_STRING,
-    HEX_PAIR,
     KEYWORD_DICT_BEGIN,
     KEYWORD_DICT_END,
     KWD,
     LIT,
     PSEOF,
-    SPC,
     PSKeyword,
     PSStackParser,
     keyword_name,
@@ -140,9 +138,7 @@ def _tokenize(data, start, chunk_end):
                     if k < n and data[k] == 0x23:  # '#'
                         hex_digits = b""
                         k += 1
-                        while (
-                            k < n and len(hex_digits) < 2 and data[k] in _HEX_DIGITS
-                        ):
+                        while k < n and len(hex_digits) < 2 and data[k] in _HEX_DIGITS:
                             hex_digits += data[k : k + 1]
                             k += 1
                         if k >= n - 1:
@@ -414,7 +410,7 @@ class FastPageInterpreter(PDFPageInterpreter):
         push = self.push
         while True:
             try:
-                (_, obj) = parser.nextobject()
+                _, obj = parser.nextobject()
             except PSEOF:
                 break
             if isinstance(obj, PSKeyword):

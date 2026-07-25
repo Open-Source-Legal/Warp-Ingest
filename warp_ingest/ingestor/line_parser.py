@@ -639,9 +639,7 @@ class Line:
             # remove punctuation unless (word) or unless it is the first token
             if (
                 (last_char in _PUNCT_SET or last_char in _END_QUOTES_SET)
-                and not (
-                    token[0] in _PUNCT_SET or token[0] in _START_QUOTES_SET
-                )
+                and not (token[0] in _PUNCT_SET or token[0] in _START_QUOTES_SET)
                 and (not idx == 0 or last_char == ":")
             ):
                 token = token[0:-1]
