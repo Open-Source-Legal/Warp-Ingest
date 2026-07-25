@@ -185,23 +185,25 @@ def _classify_rules(rule_list):
 
 
 _rules_fast, _DOTTED_BY_FIRST = _classify_rules(rules)
+# Chunk-start anchors that could begin a dotted-rule match: a char from the
+# dotted rules' first-letter set not preceded by a non-space (i.e. at a
+# whitespace-delimited chunk start).  Scanned in C by the regex engine so the
+# Python-level anchor loop below only visits genuinely relevant positions.
+_DOTTED_ANCHOR_RE = re.compile(
+    r"(?<!\S)[" + re.escape("".join(sorted(_DOTTED_BY_FIRST))) + r"]"
+)
 
 
 def _rule_candidates(text_cf):
     """(exact_cands, dotted_ok) for *text_cf* — see block comment above.
 
-    ``exact_cands`` is the word_exact candidate set; ``dotted_ok`` the set of
-    dotted abbs whose runs all line up at some chunk-start anchor.  Both are
-    computed in one pass over the text's whitespace-delimited chunks."""
+    ``exact_cands`` is the word_exact candidate set (built from the text's
+    whitespace-delimited chunks); ``dotted_ok`` the set of dotted abbs whose
+    literal runs all line up at some chunk-start anchor."""
     exact = set()
     add = exact.add
-    dotted_ok = set()
-    n = len(text_cf)
     pfx_cap = _MAX_ABB_LEN + 3
-    dotted_by_first = _DOTTED_BY_FIRST
-    startswith = text_cf.startswith
-    for m in _NONSPACE_RUN.finditer(text_cf):
-        ch = m.group()
+    for ch in text_cf.split():
         if ch.isascii():
             add(ch)
             if len(ch) > 1:
@@ -210,21 +212,24 @@ def _rule_candidates(text_cf):
             # exotic casefolds can shift lengths; cover bounded prefixes
             for k in range(1, min(len(ch), pfx_cap) + 1):
                 add(ch[:k])
-        rules_for = dotted_by_first.get(ch[0])
-        if rules_for:
-            i = m.start()
-            for abb, r1, checks, send in rules_for:
-                if abb in dotted_ok:
-                    continue
-                if len(r1) > 1 and not startswith(r1, i):
-                    continue
-                for off, run in checks:
-                    if not startswith(run, i + off):
-                        break
-                else:
-                    j = i + send
-                    if j < n and text_cf[j].isspace():
-                        dotted_ok.add(abb)
+    dotted_ok = set()
+    n = len(text_cf)
+    dotted_by_first = _DOTTED_BY_FIRST
+    startswith = text_cf.startswith
+    for m in _DOTTED_ANCHOR_RE.finditer(text_cf):
+        i = m.start()
+        for abb, r1, checks, send in dotted_by_first[text_cf[i]]:
+            if abb in dotted_ok:
+                continue
+            if len(r1) > 1 and not startswith(r1, i):
+                continue
+            for off, run in checks:
+                if not startswith(run, i + off):
+                    break
+            else:
+                j = i + send
+                if j < n and text_cf[j].isspace():
+                    dotted_ok.add(abb)
     return exact, dotted_ok
 
 # match content inside brackets

@@ -615,11 +615,24 @@ class Line:
         has_page_word = False
         if self.length == 0:
             return
+        # Loop-local mirrors of the per-token counters/flags (bound back to
+        # attributes after the loop) and pre-bound lookups: this loop runs
+        # once per token of every unique line in a document and dominates the
+        # engine profile.  Semantics are unchanged, statement for statement.
+        title_word_count = alpha_count = number_count = 0
+        stop_word_count = dollar_count = pct_count = date_entry_count = 0
+        eff_length = 0
+        hit_colon = False
+        contains_state = False
+        words = self.words
+        words_append = words.append
+        noun_chunks_append = self.noun_chunks.append
+        noun_chunk_ending_tokens = self.noun_chunk_ending_tokens
         for idx, token in enumerate(tokens):
             if token in unicode_list_types:
                 token = unicode_list_types[token]
             if ":" in token:
-                self.hit_colon = True
+                hit_colon = True
 
             # remove punctuation unless (word) or unless it is the first token or if it has colon
             last_char = token[-1]
@@ -635,62 +648,64 @@ class Line:
 
             if len(token) == 0:
                 continue
+            tok_lower = token.lower()
             # if prev token contained comma, check if current token is state name
             if prev_token_comma and (
-                token.lower() in states or token.lower() in states_abbreviations
+                tok_lower in states or tok_lower in states_abbreviations
             ):
-                self.contains_state = True
+                contains_state = True
                 prev_token_comma = False
             if prev_token_comma:
                 prev_token_comma = False
             if last_char == ",":
                 prev_token_comma = True
-            if idx == 0 and not token.lower() == "i" and not token.lower() == "a":
-                self.check_numbered_line(token)
+            if idx == 0:
+                if not tok_lower == "i" and not tok_lower == "a":
+                    self.check_numbered_line(token)
+                self.first_word_title = token[0].isupper()
 
             if token.istitle() or token.isupper():  # and not self.hit_colon:
-                self.title_word_count = self.title_word_count + 1
+                title_word_count += 1
 
             if token.isalpha():
                 # if not self.hit_colon:
-                self.alpha_count = self.alpha_count + 1
+                alpha_count += 1
                 if not first_alpha_found:
                     first_alpha_found = True
-            if idx == 0:
-                self.first_word_title = token[0].isupper()
 
             word = make_word(token)
-            if not has_page_word and word.text.lower().startswith("page"):
+            if not has_page_word and tok_lower.startswith("page"):
                 has_page_word = True
             if word.is_number:
-                self.number_count = self.number_count + 1
+                number_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
             if word.is_date_entry:
-                self.date_entry_count += 1
+                date_entry_count += 1
                 if idx == last_idx:
                     self.last_word_date = True
             if word.is_dollar:
-                self.dollar_count = self.dollar_count + 1
+                dollar_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
             if word.is_percent:
-                self.pct_count = self.pct_count + 1
+                pct_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
-            self.eff_length += word.length
+            word_length = word.length
+            eff_length += word_length
 
-            if word.length == 1:
+            if word_length == 1:
                 single_letter_word_count += 1
 
             if word.is_stop_word:
-                if not self.hit_colon:
-                    self.stop_word_count = self.stop_word_count + 1
+                if not hit_colon:
+                    stop_word_count += 1
                 if idx == last_idx and len(token) != 1 and not token.isupper():
                     self.last_word_is_stop_word = True
-            if word.is_noun or word.text == "&":
+            if word.is_noun or token == "&":
                 noun = word.text_without_punct
-                prev_word = self.words[-1] if len(self.words) > 0 else None
+                prev_word = words[-1] if words else None
                 if (
                     prev_word
                     and (prev_word.is_number or prev_word.is_number_range)
@@ -702,24 +717,35 @@ class Line:
                 if noun.endswith("'s"):
                     noun = noun[0:-2]
                     noun_chunk_buf.append(noun)
-                    self.noun_chunks.append(" ".join(noun_chunk_buf))
+                    noun_chunks_append(" ".join(noun_chunk_buf))
                     noun_chunk_buf = []
-                elif (
+                elif noun_chunk_ending_tokens and (
                     "".join([x.lower() for x in noun if x not in {".", ","}])
-                    in self.noun_chunk_ending_tokens
+                    in noun_chunk_ending_tokens
                 ):
                     noun_chunk_buf.append(noun)
-                    self.noun_chunks.append(" ".join(noun_chunk_buf))
+                    noun_chunks_append(" ".join(noun_chunk_buf))
                     noun_chunk_buf = []
                 else:
                     noun_chunk_buf.append(noun)
-            elif len(noun_chunk_buf) and word.is_number and word.text[0] not in ["$"]:
+            elif noun_chunk_buf and word.is_number and token[0] != "$":
                 noun_chunk_buf.append(word.text_without_punct)
-            elif len(noun_chunk_buf):
-                self.noun_chunks.append(" ".join(noun_chunk_buf))
+            elif noun_chunk_buf:
+                noun_chunks_append(" ".join(noun_chunk_buf))
                 noun_chunk_buf = []
 
-            self.words.append(word)
+            words_append(word)
+
+        self.title_word_count = title_word_count
+        self.alpha_count = alpha_count
+        self.number_count = number_count
+        self.stop_word_count = stop_word_count
+        self.dollar_count = dollar_count
+        self.pct_count = pct_count
+        self.date_entry_count = date_entry_count
+        self.eff_length = eff_length
+        self.hit_colon = hit_colon
+        self.contains_state = contains_state
 
         if len(noun_chunk_buf) > 0:
             self.noun_chunks.append(" ".join(noun_chunk_buf))
