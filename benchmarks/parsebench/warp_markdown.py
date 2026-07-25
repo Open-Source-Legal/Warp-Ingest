@@ -697,10 +697,14 @@ def _strip_page_chrome(
 # still extracts CJK).  Reverted per-page if stripping would empty the page (no
 # worse than leaving it).  Env-gated and OFF by default for faithful ParseBench.
 _CJK_STRIP = os.environ.get("WARP_CJK_STRIP", "0") == "1"
-_CJK_RE = re.compile(
-    "[一-鿿぀-ゟ゠-ヿ"
-    "\U0001f600-\U0001f64f\U0001f300-\U0001f5ff"
-    "\U0001f680-\U0001f6ff\U0001f1e0-\U0001f1ff]+"
+_CJK_STRIP_RANGES = (
+    (0x3040, 0x309F),  # Hiragana
+    (0x30A0, 0x30FF),  # Katakana
+    (0x4E00, 0x9FFF),  # CJK Unified Ideographs
+    (0x1F1E0, 0x1F1FF),  # Regional indicator symbols
+    (0x1F300, 0x1F5FF),  # Miscellaneous symbols and pictographs
+    (0x1F600, 0x1F64F),  # Emoticons
+    (0x1F680, 0x1F6FF),  # Transport and map symbols
 )
 
 
@@ -738,7 +742,17 @@ def _page_columns_from_xhtml(html: str) -> dict[int, list[tuple[float, float]]]:
 def _strip_cjk(md: str) -> str:
     if not _CJK_STRIP or not md:
         return md
-    stripped = _CJK_RE.sub(" ", md)
+    # Keep the benchmark's exact scope explicit instead of encoding these
+    # broad Unicode intervals as regex ranges.  The latter are easy to make
+    # overly permissive and are flagged by CodeQL's py/overly-large-range query.
+    stripped = "".join(
+        (
+            " "
+            if any(start <= ord(char) <= end for start, end in _CJK_STRIP_RANGES)
+            else char
+        )
+        for char in md
+    )
     # collapse the whitespace the removal leaves behind
     stripped = re.sub(r"[ \t]{2,}", " ", stripped)
     # keep the original if stripping removed all alphanumeric content (a pure-CJK
