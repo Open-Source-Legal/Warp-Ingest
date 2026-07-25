@@ -3,7 +3,7 @@
 Goal: make warp's parse speed competitive without regressing quality or tests.
 Methodology and levers, with measured effect and regression risk.
 
-## Round 4 (2026-07-25): content tokenizer, char-dict device, GC scheduling, engine prefilters — 1.5×
+## Round 4 (2026-07-25): content tokenizer, char-dict device, GC scheduling, engine prefilters — 1.56× default / 1.74× single-thread
 
 All levers are **output-identical** and verified three ways: byte-identity of
 XHTML + `all`/`json`/`html` renders + block texts over a 36-doc corpus (the
@@ -13,12 +13,20 @@ pdfminer's on every content stream of every fixture PDF (5.3k pages, 42M
 tokens, positions included) plus ~12k adversarial fuzz cases; and the full
 pytest suite.
 
-| config (dense set, no-OCR, 3-run warm median, 4-CPU box, Python 3.11) | front-end | engine | total | **pages/s** |
+Headline (dense set, no-OCR, 3-run warm median per harness invocation,
+4-CPU box, Python 3.11).  The default-workers before/after was measured as
+**three interleaved baseline/current pairs** (baseline = `main` @ bd76cc6 in
+a git worktree, alternating with this tree in one session) so box noise
+cannot flatter either side; pairwise ratios were 1.61× / 1.54× / 1.58×:
+
+| config | front-end | engine | total | **pages/s** |
 |---|---|---|---|---|
-| round-3 tip (`main` @ bd76cc6), default workers | 7024 ms | 6037 ms | 13061 ms | **22.0** |
-| + round 4, default workers | 3938 ms | 4583 ms | 8521 ms | **33.7** (**1.53×**) |
+| round-3 tip, default workers (median of 3) | 6701 ms | 5938 ms | 12639 ms | **22.7** |
+| + round 4, default workers (median of 3) | 3522 ms | 4423 ms | 7945 ms | **35.5** (**1.56×**; worst pair 1.54×) |
 | round-3 tip, workers=1 | 19745 ms | 6099 ms | 25844 ms | **11.1** |
-| + round 4, workers=1 | see final table below | | | |
+| + round 4, workers=1 | 10501 ms | 4379 ms | 14880 ms | **19.3** (**1.74×**) |
+
+Per-half medians (default workers): front-end **1.90×**, engine **1.34×**.
 
 1. **Fast content-stream tokenizer** (`file_parser/fast_content_parser.py`,
    ~55% of front-end time): pdfminer tokenizes content streams through a
@@ -80,6 +88,11 @@ pytest suite.
    empty (always, for engine bare lines); `indent_parser` digit count
    short-circuits at its threshold; one BS4 `.text` walk per `<p>` per
    phase (`should_ignore_line` now takes the hoisted text).
+6. **Small-document parallel gate**: `WARP_FE_PARALLEL_MIN_PAGES` default
+   8 → 3.  The persistent spawn pool makes per-document startup cheap, so
+   3–6 page documents gain ~25% front-end wall time from striping
+   (byte-identity of the parallel path re-verified on the small
+   contracts); 1–2 page documents stay serial.
 
 Not pursued in round 4: native word extraction (replacing pdfplumber's
 `WordExtractor`; ~10-15% of FE, high divergence risk in `cluster_objects`

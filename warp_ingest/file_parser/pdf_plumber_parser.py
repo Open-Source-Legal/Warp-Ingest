@@ -1611,7 +1611,10 @@ def _fe_parallel_min_pages():
             return max(2, int(env))
         except ValueError:
             logger.warning("invalid WARP_FE_PARALLEL_MIN_PAGES=%r; using default", env)
-    return 8
+    # The persistent spawn pool makes per-document startup cheap (IPC + one
+    # pdfplumber.open per worker), so even 3-6 page documents gain ~25%
+    # front-end wall time from striping; 1-2 page documents stay serial.
+    return 3
 
 
 def _drop_fe_pool_locked():
