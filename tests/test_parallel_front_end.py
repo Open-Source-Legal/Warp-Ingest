@@ -72,6 +72,6 @@ def test_min_pages_env_parsing(monkeypatch):
     monkeypatch.setenv("WARP_FE_PARALLEL_MIN_PAGES", "1")
     assert ppp._fe_parallel_min_pages() == 2  # floored: a 1-page doc is serial
     monkeypatch.setenv("WARP_FE_PARALLEL_MIN_PAGES", "junk")
-    assert ppp._fe_parallel_min_pages() == 8
+    assert ppp._fe_parallel_min_pages() == 3
     monkeypatch.delenv("WARP_FE_PARALLEL_MIN_PAGES")
-    assert ppp._fe_parallel_min_pages() == 8
+    assert ppp._fe_parallel_min_pages() == 3

@@ -99,6 +99,19 @@ ends_with_sentence_delimiter_pattern = re.compile(
 )
 conjunction_list = ["for", "and", "not", "but", "or", "yet", "so", "between"]
 
+# Frozen-set views of the punctuation/quote tables (perf): single-character
+# membership tests against a str scan the string; sets hash.  Contents are
+# identical to the str/list forms above, which stay for compat.
+_PUNCT_SET = frozenset(string.punctuation)
+_PUNCTS_EXT_SET = frozenset(punctuations)  # string.punctuation + "“"
+_START_QUOTES_SET = frozenset(start_quotations)
+_END_QUOTES_SET = frozenset(end_quotations)
+_CONTINUING_CHARS_SET = frozenset(continuing_chars)
+# check_header's numbered-header pattern, compiled once (it was re-compiled on
+# every call; re.compile's internal cache still charged lookup overhead).
+_NUMBERED_HEADER_PATTERN = re.compile(r"^\d+\.\s+(\d+|[A-Z])")
+_WORD_STRIP_CHARS = ".,;:()[]\"'"
+
 
 class Word:
     def __init__(self, token):
@@ -119,14 +132,14 @@ class Word:
         text_without_punct = self.text
 
         while len(text_without_punct) > 1 and (
-            text_without_punct[-1] in string.punctuation
-            or text_without_punct[-1] in end_quotations
+            text_without_punct[-1] in _PUNCT_SET
+            or text_without_punct[-1] in _END_QUOTES_SET
         ):
             text_without_punct = text_without_punct[0:-1]
         # remove leading unbalancced punctuations
         while len(text_without_punct) > 1 and (
-            text_without_punct[0] in string.punctuation
-            or text_without_punct[0] in start_quotations
+            text_without_punct[0] in _PUNCT_SET
+            or text_without_punct[0] in _START_QUOTES_SET
         ):
             text_without_punct = text_without_punct[1:]
 
@@ -278,9 +291,13 @@ class Line:
         self.parse_line()
         self.uppercase_word_count = 0
 
-    def check_header(self):
+    def check_header(self, has_page_word=None):
         """
         Determines whether the current line is a header based on various patterns and conditions.
+
+        ``has_page_word`` — whether any word starts with "page" (case-folded);
+        parse_line passes the flag it tracked while building ``self.words`` so
+        this check need not rescan them.  ``None`` recomputes it here.
         """
 
         # Immediately identify lines starting with '%' as headers
@@ -288,9 +305,8 @@ class Line:
             self.is_header = True
             return
 
-        # Define and apply regex pattern for numbered headers (e.g., "13. Audit Rights" or "4. 400 WESTLAKE PROJECT")
-        numbered_header_pattern = re.compile(r"^\d+\.\s+(\d+|[A-Z])")
-        if numbered_header_pattern.match(self.text):
+        # Apply regex pattern for numbered headers (e.g., "13. Audit Rights" or "4. 400 WESTLAKE PROJECT")
+        if _NUMBERED_HEADER_PATTERN.match(self.text):
             self.is_header = True
             return
 
@@ -313,10 +329,11 @@ class Line:
         )
 
         # Identify if the line contains a page number, which should not be considered a header
-        contains_page_number = (
-            any(word.text.lower().startswith("page") for word in self.words)
-            and self.number_count == 1
-        )
+        if has_page_word is None:
+            has_page_word = any(
+                word.text.lower().startswith("page") for word in self.words
+            )
+        contains_page_number = has_page_word and self.number_count == 1
 
         # Calculate the ratio of title-like words (starting with uppercase) to effective word count
         title_ratio = (
@@ -362,7 +379,7 @@ class Line:
 
         # Check if the last character is punctuation, excluding specific symbols
         last_letter_is_punctuation = (
-            self.last_word[-1] in punctuations
+            self.last_word[-1] in _PUNCTS_EXT_SET
             and self.last_word[-1] not in ":?.)]%"
             and ends_with_delim
         )
@@ -434,7 +451,7 @@ class Line:
 
     def check_list_item(self):
         text = self.text.strip()
-        self.has_list_char = text[0] in list_types.keys()
+        self.has_list_char = text[0] in list_types
         # if not self.has_list_char and text[0] in ambiguous_list_chars:
         #     self.has_list_char = text[1:].strip()[0].isalpha()
         self.is_list_item = self.has_list_char and self.first_word[-1] not in ":?.)]%$"
@@ -595,80 +612,98 @@ class Line:
         self.eff_length = 0
         single_letter_word_count = 0
         noun_chunk_buf = []
+        has_page_word = False
         if self.length == 0:
             return
+        # Loop-local mirrors of the per-token counters/flags (bound back to
+        # attributes after the loop) and pre-bound lookups: this loop runs
+        # once per token of every unique line in a document and dominates the
+        # engine profile.  Semantics are unchanged, statement for statement.
+        title_word_count = alpha_count = number_count = 0
+        stop_word_count = dollar_count = pct_count = date_entry_count = 0
+        eff_length = 0
+        hit_colon = False
+        contains_state = False
+        words = self.words
+        words_append = words.append
+        noun_chunks_append = self.noun_chunks.append
+        noun_chunk_ending_tokens = self.noun_chunk_ending_tokens
         for idx, token in enumerate(tokens):
-            if token in unicode_list_types.keys():
+            if token in unicode_list_types:
                 token = unicode_list_types[token]
-            if token.__contains__(":"):
-                self.hit_colon = True
+            if ":" in token:
+                hit_colon = True
 
             # remove punctuation unless (word) or unless it is the first token or if it has colon
             last_char = token[-1]
             # remove punctuation unless (word) or unless it is the first token
             if (
-                (token[-1] in string.punctuation or token[-1] in end_quotations)
-                and not (token[0] in string.punctuation or token[0] in start_quotations)
-                and (not idx == 0 or token[-1] == ":")
+                (last_char in _PUNCT_SET or last_char in _END_QUOTES_SET)
+                and not (token[0] in _PUNCT_SET or token[0] in _START_QUOTES_SET)
+                and (not idx == 0 or last_char == ":")
             ):
                 token = token[0:-1]
 
             if len(token) == 0:
                 continue
+            tok_lower = token.lower()
             # if prev token contained comma, check if current token is state name
             if prev_token_comma and (
-                token.lower() in states or token.lower() in states_abbreviations
+                tok_lower in states or tok_lower in states_abbreviations
             ):
-                self.contains_state = True
+                contains_state = True
                 prev_token_comma = False
             if prev_token_comma:
                 prev_token_comma = False
             if last_char == ",":
                 prev_token_comma = True
-            if idx == 0 and not token.lower() == "i" and not token.lower() == "a":
-                self.check_numbered_line(token)
+            if idx == 0:
+                if not tok_lower == "i" and not tok_lower == "a":
+                    self.check_numbered_line(token)
+                self.first_word_title = token[0].isupper()
 
             if token.istitle() or token.isupper():  # and not self.hit_colon:
-                self.title_word_count = self.title_word_count + 1
+                title_word_count += 1
 
             if token.isalpha():
                 # if not self.hit_colon:
-                self.alpha_count = self.alpha_count + 1
+                alpha_count += 1
                 if not first_alpha_found:
                     first_alpha_found = True
-            if idx == 0:
-                self.first_word_title = token[0].isupper()
 
             word = make_word(token)
+            if not has_page_word and tok_lower.startswith("page"):
+                has_page_word = True
             if word.is_number:
-                self.number_count = self.number_count + 1
+                number_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
             if word.is_date_entry:
-                self.date_entry_count += 1
+                date_entry_count += 1
                 if idx == last_idx:
                     self.last_word_date = True
             if word.is_dollar:
-                self.dollar_count = self.dollar_count + 1
+                dollar_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
             if word.is_percent:
-                self.pct_count = self.pct_count + 1
+                pct_count += 1
                 if idx == last_idx:
                     self.last_word_number = True
-            self.eff_length += word.length
+            word_length = word.length
+            eff_length += word_length
 
-            if word.length == 1:
+            if word_length == 1:
                 single_letter_word_count += 1
 
             if word.is_stop_word:
-                if not self.hit_colon:
-                    self.stop_word_count = self.stop_word_count + 1
+                if not hit_colon:
+                    stop_word_count += 1
                 if idx == last_idx and len(token) != 1 and not token.isupper():
                     self.last_word_is_stop_word = True
-            if word.is_noun or word.text == "&":
+            if word.is_noun or token == "&":
                 noun = word.text_without_punct
-                prev_word = self.words[-1] if len(self.words) > 0 else None
+                prev_word = words[-1] if words else None
                 if (
                     prev_word
                     and (prev_word.is_number or prev_word.is_number_range)
@@ -680,24 +715,35 @@ class Line:
                 if noun.endswith("'s"):
                     noun = noun[0:-2]
                     noun_chunk_buf.append(noun)
-                    self.noun_chunks.append(" ".join(noun_chunk_buf))
+                    noun_chunks_append(" ".join(noun_chunk_buf))
                     noun_chunk_buf = []
-                elif (
+                elif noun_chunk_ending_tokens and (
                     "".join([x.lower() for x in noun if x not in {".", ","}])
-                    in self.noun_chunk_ending_tokens
+                    in noun_chunk_ending_tokens
                 ):
                     noun_chunk_buf.append(noun)
-                    self.noun_chunks.append(" ".join(noun_chunk_buf))
+                    noun_chunks_append(" ".join(noun_chunk_buf))
                     noun_chunk_buf = []
                 else:
                     noun_chunk_buf.append(noun)
-            elif len(noun_chunk_buf) and word.is_number and word.text[0] not in ["$"]:
+            elif noun_chunk_buf and word.is_number and token[0] != "$":
                 noun_chunk_buf.append(word.text_without_punct)
-            elif len(noun_chunk_buf):
-                self.noun_chunks.append(" ".join(noun_chunk_buf))
+            elif noun_chunk_buf:
+                noun_chunks_append(" ".join(noun_chunk_buf))
                 noun_chunk_buf = []
 
-            self.words.append(word)
+            words_append(word)
+
+        self.title_word_count = title_word_count
+        self.alpha_count = alpha_count
+        self.number_count = number_count
+        self.stop_word_count = stop_word_count
+        self.dollar_count = dollar_count
+        self.pct_count = pct_count
+        self.date_entry_count = date_entry_count
+        self.eff_length = eff_length
+        self.hit_colon = hit_colon
+        self.contains_state = contains_state
 
         if len(noun_chunk_buf) > 0:
             self.noun_chunks.append(" ".join(noun_chunk_buf))
@@ -716,13 +762,13 @@ class Line:
         self.check_ends_with_period()
         self.first_char = self.text[0]
         self.has_continuing_chars = not self.numbered_line and (
-            self.first_char.islower() or self.first_char in continuing_chars
+            self.first_char.islower() or self.first_char in _CONTINUING_CHARS_SET
         )
-        self.last_continuing_char = self.last_char in continuing_chars
+        self.last_continuing_char = self.last_char in _CONTINUING_CHARS_SET
 
         self.check_zipcode_or_pobox()
         self.check_list_item()
-        self.check_header()
+        self.check_header(has_page_word)
         self.check_table_row()
 
         self.separate_line = (
@@ -773,13 +819,13 @@ class Line:
         # (ends with comma/conjunction), or *begins* with a lowercase word, or is a
         # recital clause opening with a generic legal-boilerplate trigger.
         first_alpha = ""
-        for w in self.text.split():
-            s = w.strip(".,;:()[]\"'")
+        for w in tokens:
+            s = w.strip(_WORD_STRIP_CHARS)
             if not s or not s[0].isalpha():
                 continue
             first_alpha = s
             break
-        cleaned = [w.strip(".,;:()[]\"'").lower() for w in self.text.split()]
+        cleaned = [w.strip(_WORD_STRIP_CHARS).lower() for w in tokens]
         first_word = cleaned[0] if cleaned else ""
         first_two = " ".join(cleaned[:2]) if len(cleaned) >= 2 else ""
         is_recital_trigger = (
