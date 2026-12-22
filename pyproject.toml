@@ -6,6 +6,7 @@ name = "warp-ingest"
 dynamic = ["version"]
 description = "Pure-Python, RAG-friendly document parsers (PDF/HTML/text/XML/Markdown). Java- and Tika-free."
 readme = "README.md"
+keywords = ["pdf", "pdf-parser", "document-parsing", "layout-analysis", "rag", "legal-ai", "legaltech"]
 requires-python = ">=3.10,<3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE.txt", "NOTICE.txt"]
